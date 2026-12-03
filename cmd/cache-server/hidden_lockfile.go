@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,13 @@ type hiddenLockfileRestoreResult struct {
 	MatchedKey string   `json:"matched_key,omitempty"`
 	CacheHit   bool     `json:"cache_hit"`
 	Warnings   []string `json:"warnings,omitempty"`
+}
+
+type hiddenLockfileSaveResult struct {
+	Changed           bool   `json:"changed"`
+	PreviouslyExisted bool   `json:"previously_existed"`
+	Saved             bool   `json:"saved"`
+	Key               string `json:"key"`
 }
 
 type hiddenLockfileBackend interface {
@@ -109,10 +117,16 @@ func hiddenLockfileSaveCommand(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet(hiddenLockfileCommandName+" save", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var (
-		workspace = flags.String("workspace", "", "workspace containing the Bazel project")
-		lockfile  = flags.String("lockfile", "", "restored hidden lockfile path")
-		key       = flags.String("key", "", "immutable cache key")
-		timeout   = flags.Duration("timeout", 5*time.Minute, "timeout for the refresh and save")
+		workspace        = flags.String("workspace", "", "workspace containing the Bazel project")
+		lockfile         = flags.String("lockfile", "", "restored hidden lockfile path")
+		key              = flags.String("key", "", "immutable cache key")
+		timeout          = flags.Duration("timeout", 5*time.Minute, "timeout for the refresh and save")
+		publish          = flags.Bool("publish", true, "publish the refreshed lockfile")
+		publishIfChanged = flags.Bool(
+			"publish-if-changed",
+			true,
+			"publish when the refreshed lockfile differs from an existing file",
+		)
 	)
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s save: %w", hiddenLockfileCommandName, err)
@@ -134,13 +148,22 @@ func hiddenLockfileSaveCommand(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	refresh := func(ctx context.Context, workspace string) error {
-		return refreshHiddenLockfile(ctx, workspace, stdout, stderr)
+		return refreshHiddenLockfile(ctx, workspace, stderr, stderr)
 	}
-	if err := saveHiddenLockfile(ctx, backend, *workspace, *lockfile, *key, refresh); err != nil {
+	result, err := saveHiddenLockfile(
+		ctx,
+		backend,
+		*workspace,
+		*lockfile,
+		*key,
+		*publish,
+		*publishIfChanged,
+		refresh,
+	)
+	if err != nil {
 		return fmt.Errorf("%s save: %w", hiddenLockfileCommandName, err)
 	}
-	fmt.Fprintf(stdout, "saved hidden Bazel lockfile as %s\n", *key)
-	return nil
+	return json.NewEncoder(stdout).Encode(result)
 }
 
 func hiddenLockfilePlatform() (string, error) {
@@ -328,27 +351,72 @@ func saveHiddenLockfile(
 	workspace string,
 	lockfile string,
 	key string,
+	publish bool,
+	publishIfChanged bool,
 	refresh func(context.Context, string) error,
-) error {
+) (hiddenLockfileSaveResult, error) {
+	before, previouslyExisted, err := hiddenLockfileFileDigest(lockfile)
+	if err != nil {
+		return hiddenLockfileSaveResult{}, err
+	}
 	if err := refresh(ctx, workspace); err != nil {
-		return fmt.Errorf("refresh hidden lockfile: %w", err)
+		return hiddenLockfileSaveResult{}, fmt.Errorf("refresh hidden lockfile: %w", err)
 	}
 	file, err := os.Open(lockfile)
 	if err != nil {
-		return fmt.Errorf("open hidden lockfile: %w", err)
+		return hiddenLockfileSaveResult{}, fmt.Errorf("open hidden lockfile: %w", err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("stat hidden lockfile: %w", err)
+		return hiddenLockfileSaveResult{}, fmt.Errorf("stat hidden lockfile: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("hidden lockfile is not a regular file")
+		return hiddenLockfileSaveResult{}, errors.New("hidden lockfile is not a regular file")
 	}
-	if err := backend.Save(ctx, key, file, info.Size()); err != nil {
-		return err
+	afterHash := sha256.New()
+	if _, err := io.Copy(io.Discard, io.TeeReader(file, afterHash)); err != nil {
+		return hiddenLockfileSaveResult{}, fmt.Errorf("read refreshed hidden lockfile: %w", err)
 	}
-	return nil
+	changed := !previouslyExisted || !bytes.Equal(before, afterHash.Sum(nil))
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return hiddenLockfileSaveResult{}, fmt.Errorf("rewind hidden lockfile: %w", err)
+	}
+	shouldPublish := publish && (publishIfChanged || !changed || !previouslyExisted)
+	if shouldPublish {
+		if err := backend.Save(ctx, key, file, info.Size()); err != nil {
+			return hiddenLockfileSaveResult{}, err
+		}
+	}
+	return hiddenLockfileSaveResult{
+		Changed:           changed,
+		PreviouslyExisted: previouslyExisted,
+		Saved:             shouldPublish,
+		Key:               key,
+	}, nil
+}
+
+func hiddenLockfileFileDigest(path string) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open hidden lockfile before refresh: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("stat hidden lockfile before refresh: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, errors.New("hidden lockfile before refresh is not a regular file")
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return nil, false, fmt.Errorf("read hidden lockfile before refresh: %w", err)
+	}
+	return hash.Sum(nil), true, nil
 }
 
 func bazelOutputBase(ctx context.Context, workspace string) (string, error) {

@@ -7,7 +7,13 @@ const test = require("node:test");
 
 const os = require("node:os");
 
-const { buildSummary, publishHiddenLockfile, publishLog } = require("./post");
+const {
+  buildHiddenLockfileSummary,
+  buildSummary,
+  hiddenLockfileChangeViolation,
+  publishHiddenLockfile,
+  publishLog,
+} = require("./post");
 
 const statsSource = fs.readFileSync(
   path.join(__dirname, "..", "internal", "server", "stats.go"),
@@ -245,12 +251,21 @@ test("the hidden lockfile is refreshed and published through the server binary",
     timeoutSeconds: 45,
     spawn: (command, args, options) => {
       invocation = { command, args, options };
-      return { status: 0, stdout: "saved hidden lockfile\n", stderr: "" };
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          changed: true,
+          previously_existed: true,
+          saved: true,
+          key: "primary",
+        }),
+        stderr: "bazel mod deps output\n",
+      };
     },
     write,
     warn,
   });
-  assert.equal(published, true);
+  assert.equal(published.changed, true);
   assert.deepEqual(invocation.args.slice(0, 7), [
     "hidden-lockfile",
     "save",
@@ -260,22 +275,46 @@ test("the hidden lockfile is refreshed and published through the server binary",
     "/output/MODULE.bazel.lock",
     "--key",
   ]);
-  assert.deepEqual(invocation.args.slice(7), ["primary", "--timeout", "45s"]);
-  assert.equal(output.stdout, "saved hidden lockfile\n");
+  assert.deepEqual(invocation.args.slice(7), [
+    "primary",
+    "--timeout",
+    "45s",
+    "--publish=true",
+    "--publish-if-changed=true",
+  ]);
+  assert.match(output.stdout, /bazel mod deps output/);
+  assert.match(output.stdout, /changed during the post refresh/);
   assert.equal(output.stderr, "");
 });
 
-test("an exact hidden lockfile hit skips refresh and publication", () => {
+test("an exact hidden lockfile hit is audited without publication", () => {
+  let invocation;
   const published = publishHiddenLockfile({
     binary: "/tmp/cache-server",
     workspace: "/repo",
     lockfile: "/output/MODULE.bazel.lock",
     primary: "primary",
     matched: "primary",
+    publishIfChanged: false,
     timeoutSeconds: 45,
-    spawn: () => assert.fail("an exact hit must not be refreshed"),
+    spawn: (command, args) => {
+      invocation = { command, args };
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          changed: true,
+          previously_existed: true,
+          saved: false,
+          key: "primary",
+        }),
+        stderr: "",
+      };
+    },
   });
-  assert.equal(published, false);
+  assert.equal(published.changed, true);
+  assert.equal(published.saved, false);
+  assert.ok(invocation.args.includes("--publish=false"));
+  assert.ok(invocation.args.includes("--publish-if-changed=false"));
 });
 
 test("a hidden lockfile save failure warns rather than failing the post step", () => {
@@ -291,4 +330,53 @@ test("a hidden lockfile save failure warns rather than failing the post step", (
     warn,
   });
   assert.match(output.stderr, /cannot save the hidden Bazel lockfile: refresh failed/);
+});
+
+test("the hidden lockfile summary signals changed and unchanged refreshes", () => {
+  const changed = buildHiddenLockfileSummary({
+    enabled: true,
+    saved: { changed: true, previously_existed: true, saved: false, key: "primary" },
+  });
+  assert.match(changed, /Changed during refresh/);
+  assert.match(changed, /hidden-lockfile-key-files/);
+
+  const unchanged = buildHiddenLockfileSummary({
+    enabled: true,
+    saved: { changed: false, previously_existed: true, saved: false, key: "primary" },
+  });
+  assert.match(unchanged, /Unchanged/);
+});
+
+test("strict mode fails only changes after an existing cache restore", () => {
+  const changed = {
+    changed: true,
+    previously_existed: true,
+    saved: false,
+    key: "primary",
+  };
+  assert.equal(hiddenLockfileChangeViolation({
+    failOnChange: true,
+    matched: "primary",
+    saved: changed,
+  }), true);
+  assert.equal(hiddenLockfileChangeViolation({
+    failOnChange: false,
+    matched: "primary",
+    saved: changed,
+  }), false);
+  assert.equal(hiddenLockfileChangeViolation({
+    failOnChange: true,
+    matched: "",
+    saved: { ...changed, previously_existed: false },
+  }), false);
+});
+
+test("the hidden lockfile summary explains read-only refreshes", () => {
+  const summary = buildHiddenLockfileSummary({
+    enabled: true,
+    reason: "Not refreshed",
+    detail: "Hidden-lockfile persistence is read-only for this job.",
+  });
+  assert.match(summary, /read-only/);
+  assert.equal(buildHiddenLockfileSummary({ enabled: false }), "");
 });

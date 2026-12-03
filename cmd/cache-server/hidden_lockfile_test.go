@@ -173,12 +173,14 @@ func TestSaveHiddenLockfileRefreshesBeforePublishing(t *testing.T) {
 	lockfile := filepath.Join(t.TempDir(), "MODULE.bazel.lock")
 	backend := &memoryHiddenLockfileBackend{}
 	refreshed := false
-	err := saveHiddenLockfile(
+	result, err := saveHiddenLockfile(
 		context.Background(),
 		backend,
 		workspace,
 		lockfile,
 		"primary",
+		true,
+		true,
 		func(_ context.Context, gotWorkspace string) error {
 			refreshed = true
 			if gotWorkspace != workspace {
@@ -192,5 +194,114 @@ func TestSaveHiddenLockfileRefreshesBeforePublishing(t *testing.T) {
 	}
 	if !refreshed || !bytes.Equal(backend.saved["primary"], []byte("refreshed")) {
 		t.Fatalf("refreshed=%t saved=%q", refreshed, backend.saved["primary"])
+	}
+	if !result.Changed || result.PreviouslyExisted {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestSaveHiddenLockfileReportsRefreshChange(t *testing.T) {
+	workspace := t.TempDir()
+	lockfile := filepath.Join(t.TempDir(), "MODULE.bazel.lock")
+	if err := os.WriteFile(lockfile, []byte("restored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &memoryHiddenLockfileBackend{}
+	result, err := saveHiddenLockfile(
+		context.Background(),
+		backend,
+		workspace,
+		lockfile,
+		"primary",
+		true,
+		true,
+		func(_ context.Context, _ string) error {
+			return os.WriteFile(lockfile, []byte("refreshed"), 0o600)
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Changed || !result.PreviouslyExisted {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestSaveHiddenLockfileReportsUnchangedRefresh(t *testing.T) {
+	workspace := t.TempDir()
+	lockfile := filepath.Join(t.TempDir(), "MODULE.bazel.lock")
+	if err := os.WriteFile(lockfile, []byte("restored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &memoryHiddenLockfileBackend{}
+	result, err := saveHiddenLockfile(
+		context.Background(),
+		backend,
+		workspace,
+		lockfile,
+		"primary",
+		true,
+		true,
+		func(context.Context, string) error { return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Changed || !result.PreviouslyExisted {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestSaveHiddenLockfileCanAuditWithoutPublishing(t *testing.T) {
+	workspace := t.TempDir()
+	lockfile := filepath.Join(t.TempDir(), "MODULE.bazel.lock")
+	if err := os.WriteFile(lockfile, []byte("restored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &memoryHiddenLockfileBackend{}
+	result, err := saveHiddenLockfile(
+		context.Background(),
+		backend,
+		workspace,
+		lockfile,
+		"primary",
+		false,
+		true,
+		func(_ context.Context, _ string) error {
+			return os.WriteFile(lockfile, []byte("refreshed"), 0o600)
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Changed || result.Saved || backend.saved != nil {
+		t.Fatalf("result=%+v saved=%v", result, backend.saved)
+	}
+}
+
+func TestSaveHiddenLockfileCanSkipChangedPublication(t *testing.T) {
+	workspace := t.TempDir()
+	lockfile := filepath.Join(t.TempDir(), "MODULE.bazel.lock")
+	if err := os.WriteFile(lockfile, []byte("restored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &memoryHiddenLockfileBackend{}
+	result, err := saveHiddenLockfile(
+		context.Background(),
+		backend,
+		workspace,
+		lockfile,
+		"primary",
+		true,
+		false,
+		func(_ context.Context, _ string) error {
+			return os.WriteFile(lockfile, []byte("refreshed"), 0o600)
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Changed || result.Saved || backend.saved != nil {
+		t.Fatalf("result=%+v saved=%v", result, backend.saved)
 	}
 }

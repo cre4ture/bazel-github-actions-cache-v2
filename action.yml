@@ -21,6 +21,10 @@ inputs:
     description: "Newline-separated workspace-relative files whose contents additionally key the hidden lockfile"
     required: false
     default: ""
+  fail-on-hidden-lockfile-change:
+    description: "Fail cleanup when a post-step refresh changes a hidden lockfile restored from an existing cache key"
+    required: false
+    default: "false"
   key-prefix:
     description: "Immutable remote-cache key namespace; change it to invalidate all Bazel remote-cache entries"
     required: false
@@ -106,6 +110,8 @@ outputs:
     description: "Initial statistics JSON"
   hidden-lockfile-cache-hit:
     description: "Whether the hidden lockfile was restored from its primary key"
+  hidden-lockfile-changed:
+    description: "Whether the hidden lockfile changed during the post-step refresh; unknown when not refreshed"
   final-stats:
     description: "Final statistics JSON emitted during post cleanup; also written to the job summary"
 runs:

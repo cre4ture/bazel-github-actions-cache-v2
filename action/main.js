@@ -143,6 +143,10 @@ async function main() {
   const backendTimeoutSeconds = positiveInteger("backend-timeout-seconds", 300, 3600);
   const hiddenLockfile = parseBoolean(input("hidden-lockfile", "false"), "hidden-lockfile");
   const hiddenLockfileKeyFiles = keyFileList(input("hidden-lockfile-key-files", ""));
+  const failOnHiddenLockfileChange = parseBoolean(
+    input("fail-on-hidden-lockfile-change", "false"),
+    "fail-on-hidden-lockfile-change",
+  );
   const packSizeMB = positiveInteger("pack-size-mb", 8, 32);
   const packFlushSeconds = positiveInteger("pack-flush-seconds", 30, 3600);
   const packRenewSeconds = positiveInteger("pack-renew-seconds", 15, 3600);
@@ -252,6 +256,7 @@ async function main() {
     saveState("hidden_lockfile_matched", restored.matched_key || "");
     saveState("hidden_lockfile_write", String(writeEnabled));
     saveState("hidden_lockfile_timeout", String(backendTimeoutSeconds));
+    saveState("hidden_lockfile_fail_on_change", String(failOnHiddenLockfileChange));
     setOutput("hidden-lockfile-cache-hit", String(restored.cache_hit));
     process.stdout.write(
       restored.matched_key

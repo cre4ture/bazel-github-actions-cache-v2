@@ -220,6 +220,7 @@ file before the job's Bazel commands:
   with:
     write: auto
     hidden-lockfile: "true"
+    fail-on-hidden-lockfile-change: "true"
     hidden-lockfile-key-files: |
       pnpm-lock.yaml
 ```
@@ -233,12 +234,25 @@ to a recent lockfile with the same module graph, which Bazel can then update.
 
 At post-step, jobs for which the existing `write` input is enabled run
 `bazel mod deps --lockfile_mode=update` and publish the complete hidden
-lockfile unless its primary key was already an exact hit. `write: auto`
+lockfile unless its primary key was already an exact hit. Exact hits are still
+refreshed and compared, but are not republished under their immutable key.
+`write: auto`
 therefore provides the same default-branch and fork protections as the remote
 cache. Cache restore and save outages warn without failing the job. A missing
 input file or a failed `bazel info` command fails the restore step; a failed
 `bazel mod deps` command is warned at post-step so it cannot turn an otherwise
 successful job into a cache failure.
+
+The post-step compares the restored hidden lockfile with the refreshed one,
+including for exact primary-key hits.
+Its `hidden-lockfile-changed` output and a dedicated workflow-summary section
+report a change, which can indicate that a significant undeclared extension
+input is missing from `hidden-lockfile-key-files`. A read-only job or failed
+refresh is reported as `unknown` rather than implying a comparison succeeded.
+Set `fail-on-hidden-lockfile-change: true` to fail the action cleanup only
+when a lockfile restored from an existing cache key changes. In strict mode the
+changed lockfile is not published, preventing an incomplete key from creating
+a new entry. A first creation without an existing cache entry does not fail.
 
 `hidden-lockfile-cache-hit` is `true` only for an exact primary-key restore.
 The output is false for a fallback restore or when hidden-lockfile caching is
@@ -252,6 +266,7 @@ disabled.
 | `fail-on-cache-error` | `false` | Strict mode; by default backend failures degrade to misses/soft upload success |
 | `hidden-lockfile` | `false` | Restore Bazel's hidden `<output_base>/MODULE.bazel.lock`; writable jobs refresh and publish it |
 | `hidden-lockfile-key-files` | `` | Additional workspace-relative lock/input files included in the primary key, one per line |
+| `fail-on-hidden-lockfile-change` | `false` | Fail cleanup if a restored hidden lockfile changes; changed content is not published |
 | `key-prefix` | `bazel-http-v1` | Immutable Bazel remote-cache namespace; change to invalidate those entries |
 | `pack-size-mb` | `8` | Target size for a CARv2 archive, 1–32 MiB |
 | `pack-flush-seconds` | `30` | Maximum local staging interval |
@@ -272,9 +287,9 @@ disabled.
 
 The main step outputs `url`, `grpc-url`, `stats-url`, `writable`, `bazel-args`,
 `grpc-bazel-args`, `initial-stats`, and `hidden-lockfile-cache-hit`. The post
-step emits `final-stats` and always writes the final counts to the job summary.
-Because post steps run after normal job steps, consume `stats-url` during the
-job if a later step must read it.
+step emits `hidden-lockfile-changed` and `final-stats`, and always writes the
+final counts to the job summary. Because post steps run after normal job
+steps, consume `stats-url` during the job if a later step must read it.
 
 ### Server log
 

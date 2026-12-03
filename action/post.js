@@ -194,13 +194,15 @@ function publishHiddenLockfile({
   lockfile,
   primary,
   matched,
+  publish = matched !== primary,
+  publishIfChanged = true,
   timeoutSeconds,
   spawn = spawnSync,
   write = (text) => process.stdout.write(text),
   warn = (text) => process.stderr.write(text),
 }) {
-  if (!binary || !lockfile || !primary || matched === primary) {
-    return false;
+  if (!binary || !lockfile || !primary) {
+    return null;
   }
   const result = spawn(
     binary,
@@ -215,16 +217,84 @@ function publishHiddenLockfile({
       primary,
       "--timeout",
       `${timeoutSeconds}s`,
+      `--publish=${publish}`,
+      `--publish-if-changed=${publishIfChanged}`,
     ],
     { encoding: "utf8", timeout: (timeoutSeconds + 30) * 1000, stdio: ["ignore", "pipe", "pipe"] },
   );
   if (result.error || result.status !== 0) {
     const reason = result.error?.message || String(result.stderr || "").trim() || `exit status ${result.status}`;
     warn(`::warning::cannot save the hidden Bazel lockfile: ${reason.replaceAll("\n", " ")}\n`);
-    return false;
+    return null;
   }
-  write(String(result.stdout || ""));
-  return true;
+  if (result.stderr) {
+    write(String(result.stderr));
+  }
+  let saved;
+  try {
+    saved = JSON.parse(result.stdout);
+  } catch (error) {
+    warn(`::warning::cannot parse hidden Bazel lockfile save result: ${error.message}\n`);
+    return null;
+  }
+  if (
+    typeof saved.changed !== "boolean" ||
+    typeof saved.previously_existed !== "boolean" ||
+    typeof saved.saved !== "boolean" ||
+    typeof saved.key !== "string"
+  ) {
+    warn("::warning::hidden Bazel lockfile save returned invalid metadata\n");
+    return null;
+  }
+  const message = saved.changed
+    ? saved.previously_existed
+      ? `The hidden Bazel lockfile changed during the post refresh${saved.saved ? " and was saved" : "; publication was skipped"}.\n`
+      : `The hidden Bazel lockfile was created during the post refresh${saved.saved ? " and was saved" : "; publication was skipped"}.\n`
+    : `The hidden Bazel lockfile was unchanged during the post refresh${saved.saved ? ` and was saved as ${saved.key}` : "; exact-hit publication was skipped"}.\n`;
+  write(message);
+  return saved;
+}
+
+function buildHiddenLockfileSummary(status) {
+  if (!status?.enabled) return "";
+  let result;
+  let detail;
+  if (status.saved) {
+    if (!status.saved.changed) {
+      result = "Unchanged";
+      detail = "The configured primary-key inputs reproduced the restored lockfile.";
+    } else if (!status.saved.previously_existed) {
+      result = "Created during refresh";
+      detail = "No hidden lockfile was restored, so this does not establish whether the key-file list is complete.";
+    } else {
+      result = "Changed during refresh";
+      detail = "The refreshed output differed from the restored lockfile. Check that `hidden-lockfile-key-files` includes every significant undeclared input.";
+      if (status.strict) {
+        result += " (failed)";
+        detail += " The action is configured to fail on this condition, and the changed lockfile was not published.";
+      }
+    }
+  } else {
+    result = status.reason;
+    detail = status.detail;
+  }
+  return [
+    "### Hidden Bazel lockfile",
+    "",
+    "| Result | Details |",
+    "|---|---|",
+    `| ${result} | ${detail} |`,
+    "",
+  ].join("\n");
+}
+
+function hiddenLockfileChangeViolation({ failOnChange, matched, saved }) {
+  return Boolean(
+    failOnChange &&
+    matched &&
+    saved?.changed &&
+    saved.previously_existed,
+  );
 }
 
 function reportLog({ logFile, name, binary, print }) {
@@ -252,15 +322,48 @@ async function post() {
   const binary = process.env.STATE_binary;
   const tempDir = process.env.STATE_temp_dir;
   const shutdownWaitSeconds = Number.parseInt(process.env.STATE_shutdown_wait_seconds || "330", 10);
-  if (process.env.STATE_hidden_lockfile_write === "true") {
-    publishHiddenLockfile({
+  const hiddenLockfileEnabled = Boolean(process.env.STATE_hidden_lockfile);
+  const hiddenLockfileWrite = process.env.STATE_hidden_lockfile_write === "true";
+  const hiddenLockfilePrimary = process.env.STATE_hidden_lockfile_primary;
+  const hiddenLockfileMatched = process.env.STATE_hidden_lockfile_matched || "";
+  const hiddenLockfileFailOnChange =
+    process.env.STATE_hidden_lockfile_fail_on_change === "true";
+  let hiddenLockfileViolation = false;
+  let hiddenLockfileStatus = {
+    enabled: hiddenLockfileEnabled,
+    reason: "Not refreshed",
+    detail: "Hidden-lockfile persistence is read-only for this job.",
+  };
+  setOutput("hidden-lockfile-changed", "unknown");
+  if (hiddenLockfileWrite) {
+    const saved = publishHiddenLockfile({
       binary,
       workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
       lockfile: process.env.STATE_hidden_lockfile,
-      primary: process.env.STATE_hidden_lockfile_primary,
-      matched: process.env.STATE_hidden_lockfile_matched || "",
+      primary: hiddenLockfilePrimary,
+      matched: hiddenLockfileMatched,
+      publish: hiddenLockfileMatched !== hiddenLockfilePrimary,
+      publishIfChanged: !(hiddenLockfileFailOnChange && hiddenLockfileMatched),
       timeoutSeconds: Math.max(1, Number.parseInt(process.env.STATE_hidden_lockfile_timeout || "", 10) || 300),
     });
+    if (saved) {
+      hiddenLockfileStatus = { enabled: hiddenLockfileEnabled, saved };
+      setOutput("hidden-lockfile-changed", String(saved.changed));
+      hiddenLockfileViolation = hiddenLockfileChangeViolation({
+        failOnChange: hiddenLockfileFailOnChange,
+        matched: hiddenLockfileMatched,
+        saved,
+      });
+      if (hiddenLockfileViolation) {
+        hiddenLockfileStatus.strict = true;
+      }
+    } else {
+      hiddenLockfileStatus = {
+        enabled: hiddenLockfileEnabled,
+        reason: "Refresh or save failed",
+        detail: "See the post-step warning; the job is not failed.",
+      };
+    }
   }
   const hasProcess = Number.isSafeInteger(pid) && pid > 0;
   const canShutdown = Boolean(hasProcess && url && token);
@@ -324,7 +427,10 @@ async function post() {
     }
   }
   if (process.env.GITHUB_STEP_SUMMARY) {
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, buildSummary(stats));
+    fs.appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      buildSummary(stats) + buildHiddenLockfileSummary(hiddenLockfileStatus),
+    );
   }
 
   if (hasProcess) {
@@ -340,6 +446,12 @@ async function post() {
       process.stderr.write(`::warning::cannot remove cache temporary directory: ${error.message}\n`);
     }
   }
+  if (hiddenLockfileViolation) {
+    process.stderr.write(
+      "::error::hidden Bazel lockfile changed after restore; the configured cache key is incomplete\n",
+    );
+    process.exitCode = 1;
+  }
 }
 
 if (require.main === module) {
@@ -349,7 +461,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  buildHiddenLockfileSummary,
   buildSummary,
+  hiddenLockfileChangeViolation,
   processExists,
   publishHiddenLockfile,
   publishLog,
