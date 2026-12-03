@@ -7,7 +7,7 @@ const test = require("node:test");
 
 const os = require("node:os");
 
-const { buildSummary, publishLog } = require("./post");
+const { buildSummary, publishHiddenLockfile, publishLog } = require("./post");
 
 const statsSource = fs.readFileSync(
   path.join(__dirname, "..", "internal", "server", "stats.go"),
@@ -231,4 +231,64 @@ test("a missing server binary warns instead of spawning", () => {
   });
   assert.equal(published, false);
   assert.match(output.stderr, /server binary is gone/);
+});
+
+test("the hidden lockfile is refreshed and published through the server binary", () => {
+  let invocation;
+  const { output, write, warn } = capture();
+  const published = publishHiddenLockfile({
+    binary: "/tmp/cache-server",
+    workspace: "/repo",
+    lockfile: "/output/MODULE.bazel.lock",
+    primary: "primary",
+    matched: "fallback",
+    timeoutSeconds: 45,
+    spawn: (command, args, options) => {
+      invocation = { command, args, options };
+      return { status: 0, stdout: "saved hidden lockfile\n", stderr: "" };
+    },
+    write,
+    warn,
+  });
+  assert.equal(published, true);
+  assert.deepEqual(invocation.args.slice(0, 7), [
+    "hidden-lockfile",
+    "save",
+    "--workspace",
+    "/repo",
+    "--lockfile",
+    "/output/MODULE.bazel.lock",
+    "--key",
+  ]);
+  assert.deepEqual(invocation.args.slice(7), ["primary", "--timeout", "45s"]);
+  assert.equal(output.stdout, "saved hidden lockfile\n");
+  assert.equal(output.stderr, "");
+});
+
+test("an exact hidden lockfile hit skips refresh and publication", () => {
+  const published = publishHiddenLockfile({
+    binary: "/tmp/cache-server",
+    workspace: "/repo",
+    lockfile: "/output/MODULE.bazel.lock",
+    primary: "primary",
+    matched: "primary",
+    timeoutSeconds: 45,
+    spawn: () => assert.fail("an exact hit must not be refreshed"),
+  });
+  assert.equal(published, false);
+});
+
+test("a hidden lockfile save failure warns rather than failing the post step", () => {
+  const { output, warn } = capture();
+  publishHiddenLockfile({
+    binary: "/tmp/cache-server",
+    workspace: "/repo",
+    lockfile: "/output/MODULE.bazel.lock",
+    primary: "primary",
+    matched: "",
+    timeoutSeconds: 45,
+    spawn: () => ({ status: 1, stdout: "", stderr: "refresh failed" }),
+    warn,
+  });
+  assert.match(output.stderr, /cannot save the hidden Bazel lockfile: refresh failed/);
 });

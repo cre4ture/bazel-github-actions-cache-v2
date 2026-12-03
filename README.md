@@ -207,13 +207,52 @@ The action can replace the external-cache URL and token in the Bazel job:
 
 Do not enable Bazel remote-cache compression with this release.
 
+### Hidden MODULE lockfile cache
+
+Bazel can omit sections for reproducible module extensions from the tracked
+`MODULE.bazel.lock` and keep those stable results in the complete
+`<output_base>/MODULE.bazel.lock`. Enable `hidden-lockfile` to restore that
+file before the job's Bazel commands:
+
+```yaml
+- id: bazel-cache
+  uses: cre4ture/bazel-github-actions-cache-v2@<FULL_COMMIT_SHA>
+  with:
+    write: auto
+    hidden-lockfile: "true"
+    hidden-lockfile-key-files: |
+      pnpm-lock.yaml
+```
+
+The action always keys the hidden lockfile by the contents of `MODULE.bazel`,
+the tracked `MODULE.bazel.lock`, `.bazelversion`, and the runner OS and
+architecture. Add extension inputs that Bazel does not declare in
+`MODULE.bazel` with `hidden-lockfile-key-files`, one workspace-relative path
+per line. A changed additional file misses the primary key but permits fallback
+to a recent lockfile with the same module graph, which Bazel can then update.
+
+At post-step, jobs for which the existing `write` input is enabled run
+`bazel mod deps --lockfile_mode=update` and publish the complete hidden
+lockfile unless its primary key was already an exact hit. `write: auto`
+therefore provides the same default-branch and fork protections as the remote
+cache. Cache restore and save outages warn without failing the job. A missing
+input file or a failed `bazel info` command fails the restore step; a failed
+`bazel mod deps` command is warned at post-step so it cannot turn an otherwise
+successful job into a cache failure.
+
+`hidden-lockfile-cache-hit` is `true` only for an exact primary-key restore.
+The output is false for a fallback restore or when hidden-lockfile caching is
+disabled.
+
 ## Inputs and outputs
 
 | Input | Default | Meaning |
 |---|---:|---|
 | `write` | `auto` | `auto`, `true`, or `false`; forks are always read-only |
 | `fail-on-cache-error` | `false` | Strict mode; by default backend failures degrade to misses/soft upload success |
-| `key-prefix` | `bazel-http-v1` | Immutable namespace; change to invalidate entries |
+| `hidden-lockfile` | `false` | Restore Bazel's hidden `<output_base>/MODULE.bazel.lock`; writable jobs refresh and publish it |
+| `hidden-lockfile-key-files` | `` | Additional workspace-relative lock/input files included in the primary key, one per line |
+| `key-prefix` | `bazel-http-v1` | Immutable Bazel remote-cache namespace; change to invalidate those entries |
 | `pack-size-mb` | `8` | Target size for a CARv2 archive, 1–32 MiB |
 | `pack-flush-seconds` | `30` | Maximum local staging interval |
 | `pack-renew-seconds` | `15` | Batching delay for pack retention renewals |
@@ -231,11 +270,11 @@ Do not enable Bazel remote-cache compression with this release.
 | `usage-artifact` | `bazel-cache-usage` | Job artifact to publish the usage record to; empty disables it |
 | `log-artifact` | `bazel-cache-server-log` | Job artifact to publish the full server log to; empty disables it |
 
-The main step outputs `url`, `grpc-url`, `stats-url`, `writable`,
-`bazel-args`, `grpc-bazel-args`, and `initial-stats`. The post step emits
-`final-stats` and always writes the final counts to the job summary. Because
-post steps run after normal job steps, consume `stats-url` during the job if a
-later step must read it.
+The main step outputs `url`, `grpc-url`, `stats-url`, `writable`, `bazel-args`,
+`grpc-bazel-args`, `initial-stats`, and `hidden-lockfile-cache-hit`. The post
+step emits `final-stats` and always writes the final counts to the job summary.
+Because post steps run after normal job steps, consume `stats-url` during the
+job if a later step must read it.
 
 ### Server log
 

@@ -57,17 +57,24 @@ func NewActionsBackend(timeout time.Duration) (*ActionsBackend, error) {
 }
 
 func (b *ActionsBackend) Load(ctx context.Context, key string, dst io.Writer) (bool, error) {
-	entry, err := b.cache.Load(ctx, key)
+	matched, err := b.Restore(ctx, []string{key}, dst)
+	return matched != "", err
+}
+
+// Restore asks the runner cache service to use the first exact or prefix match
+// in keys and writes that entry to dst.
+func (b *ActionsBackend) Restore(ctx context.Context, keys []string, dst io.Writer) (string, error) {
+	entry, err := b.cache.Load(ctx, keys...)
 	if err != nil {
-		return false, fmt.Errorf("load cache entry: %w", err)
+		return "", fmt.Errorf("load cache entry: %w", err)
 	}
 	if entry == nil {
-		return false, nil
+		return "", nil
 	}
 	if err := entry.WriteTo(ctx, dst); err != nil {
-		return false, fmt.Errorf("download cache entry: %w", err)
+		return "", fmt.Errorf("download cache entry: %w", err)
 	}
-	return true, nil
+	return entry.Key, nil
 }
 
 func (b *ActionsBackend) Exists(ctx context.Context, key string) (bool, error) {

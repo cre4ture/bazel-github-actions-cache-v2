@@ -188,6 +188,45 @@ function publishLog({
   return true;
 }
 
+function publishHiddenLockfile({
+  binary,
+  workspace,
+  lockfile,
+  primary,
+  matched,
+  timeoutSeconds,
+  spawn = spawnSync,
+  write = (text) => process.stdout.write(text),
+  warn = (text) => process.stderr.write(text),
+}) {
+  if (!binary || !lockfile || !primary || matched === primary) {
+    return false;
+  }
+  const result = spawn(
+    binary,
+    [
+      "hidden-lockfile",
+      "save",
+      "--workspace",
+      workspace,
+      "--lockfile",
+      lockfile,
+      "--key",
+      primary,
+      "--timeout",
+      `${timeoutSeconds}s`,
+    ],
+    { encoding: "utf8", timeout: (timeoutSeconds + 30) * 1000, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  if (result.error || result.status !== 0) {
+    const reason = result.error?.message || String(result.stderr || "").trim() || `exit status ${result.status}`;
+    warn(`::warning::cannot save the hidden Bazel lockfile: ${reason.replaceAll("\n", " ")}\n`);
+    return false;
+  }
+  write(String(result.stdout || ""));
+  return true;
+}
+
 function reportLog({ logFile, name, binary, print }) {
   if (!logFile || !fs.existsSync(logFile)) {
     return;
@@ -213,6 +252,16 @@ async function post() {
   const binary = process.env.STATE_binary;
   const tempDir = process.env.STATE_temp_dir;
   const shutdownWaitSeconds = Number.parseInt(process.env.STATE_shutdown_wait_seconds || "330", 10);
+  if (process.env.STATE_hidden_lockfile_write === "true") {
+    publishHiddenLockfile({
+      binary,
+      workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+      lockfile: process.env.STATE_hidden_lockfile,
+      primary: process.env.STATE_hidden_lockfile_primary,
+      matched: process.env.STATE_hidden_lockfile_matched || "",
+      timeoutSeconds: Math.max(1, Number.parseInt(process.env.STATE_hidden_lockfile_timeout || "", 10) || 300),
+    });
+  }
   const hasProcess = Number.isSafeInteger(pid) && pid > 0;
   const canShutdown = Boolean(hasProcess && url && token);
   if (!hasProcess) {
@@ -299,4 +348,10 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildSummary, processExists, publishLog, waitForProcessExit };
+module.exports = {
+  buildSummary,
+  processExists,
+  publishHiddenLockfile,
+  publishLog,
+  waitForProcessExit,
+};

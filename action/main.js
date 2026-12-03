@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const {
   input,
   booleanFlag,
@@ -51,6 +51,60 @@ function portNumber(name) {
   return value;
 }
 
+function keyFileList(value) {
+  return String(value)
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function restoreHiddenLockfile({
+  binary,
+  workspace,
+  keyFiles,
+  timeoutSeconds,
+  spawn = spawnSync,
+  warn = (message) => process.stderr.write(message),
+}) {
+  const args = [
+    "hidden-lockfile",
+    "restore",
+    "--workspace",
+    workspace,
+    "--timeout",
+    `${timeoutSeconds}s`,
+    ...keyFiles.flatMap((file) => ["--key-file", file]),
+  ];
+  const result = spawn(binary, args, {
+    encoding: "utf8",
+    timeout: (timeoutSeconds + 30) * 1000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error || result.status !== 0) {
+    const reason = result.error?.message || String(result.stderr || "").trim() || `exit status ${result.status}`;
+    throw new Error(`cannot restore the hidden Bazel lockfile: ${reason}`);
+  }
+  let restored;
+  try {
+    restored = JSON.parse(result.stdout);
+  } catch (error) {
+    throw new Error(`cannot parse hidden Bazel lockfile restore result: ${error.message}`);
+  }
+  if (
+    typeof restored.lockfile !== "string" ||
+    typeof restored.primary_key !== "string" ||
+    typeof restored.cache_hit !== "boolean" ||
+    (restored.matched_key !== undefined && typeof restored.matched_key !== "string") ||
+    (restored.warnings !== undefined && !Array.isArray(restored.warnings))
+  ) {
+    throw new Error("hidden Bazel lockfile restore returned invalid metadata");
+  }
+  for (const warning of restored.warnings || []) {
+    warn(`::warning::hidden Bazel lockfile restore: ${String(warning).replaceAll("\n", " ")}\n`);
+  }
+  return restored;
+}
+
 function serverArchitecture(platform, arch) {
   if (!["linux", "darwin", "win32"].includes(platform)) {
     throw new Error("this release supports Linux, Apple Silicon macOS, and Windows GitHub Actions runners only");
@@ -87,6 +141,8 @@ async function main() {
   const maxConcurrent = positiveInteger("max-concurrent-operations", 4, 32);
   const uploadsPerMinute = positiveInteger("max-uploads-per-minute", 180, 199);
   const backendTimeoutSeconds = positiveInteger("backend-timeout-seconds", 300, 3600);
+  const hiddenLockfile = parseBoolean(input("hidden-lockfile", "false"), "hidden-lockfile");
+  const hiddenLockfileKeyFiles = keyFileList(input("hidden-lockfile-key-files", ""));
   const packSizeMB = positiveInteger("pack-size-mb", 8, 32);
   const packFlushSeconds = positiveInteger("pack-flush-seconds", 30, 3600);
   const packRenewSeconds = positiveInteger("pack-renew-seconds", 15, 3600);
@@ -183,6 +239,26 @@ async function main() {
   saveState("binary", binary);
   saveState("log_file", logFile);
   saveState("log_artifact", logArtifact);
+  setOutput("hidden-lockfile-cache-hit", "false");
+  if (hiddenLockfile) {
+    const restored = restoreHiddenLockfile({
+      binary,
+      workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+      keyFiles: hiddenLockfileKeyFiles,
+      timeoutSeconds: backendTimeoutSeconds,
+    });
+    saveState("hidden_lockfile", restored.lockfile);
+    saveState("hidden_lockfile_primary", restored.primary_key);
+    saveState("hidden_lockfile_matched", restored.matched_key || "");
+    saveState("hidden_lockfile_write", String(writeEnabled));
+    saveState("hidden_lockfile_timeout", String(backendTimeoutSeconds));
+    setOutput("hidden-lockfile-cache-hit", String(restored.cache_hit));
+    process.stdout.write(
+      restored.matched_key
+        ? `Restored hidden Bazel lockfile from ${restored.matched_key}${os.EOL}`
+        : `No hidden Bazel lockfile restored${os.EOL}`,
+    );
+  }
   const logDescriptor = fs.openSync(logFile, "a", 0o600);
   const child = spawn(binary, args, {
     detached: true,
@@ -252,4 +328,10 @@ if (require.main === module) {
   });
 }
 
-module.exports = { artifactName, serverArchitecture, startupTimeoutMilliseconds };
+module.exports = {
+  artifactName,
+  keyFileList,
+  restoreHiddenLockfile,
+  serverArchitecture,
+  startupTimeoutMilliseconds,
+};

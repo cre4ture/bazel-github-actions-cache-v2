@@ -13,8 +13,16 @@ inputs:
     description: "Fail Bazel requests when GitHub cache is unavailable instead of degrading to misses/soft upload success"
     required: false
     default: "false"
+  hidden-lockfile:
+    description: "Restore Bazel's hidden output-base MODULE.bazel.lock; writable jobs refresh and publish it during cleanup"
+    required: false
+    default: "false"
+  hidden-lockfile-key-files:
+    description: "Newline-separated workspace-relative files whose contents additionally key the hidden lockfile"
+    required: false
+    default: ""
   key-prefix:
-    description: "Immutable GitHub cache-key namespace; change it to invalidate all entries"
+    description: "Immutable remote-cache key namespace; change it to invalidate all Bazel remote-cache entries"
     required: false
     default: bazel-http-v1
   pack-size-mb:
@@ -96,6 +104,8 @@ outputs:
     description: "Ready-to-use --remote_cache and --remote_upload_local_results flags for the gRPC endpoint"
   initial-stats:
     description: "Initial statistics JSON"
+  hidden-lockfile-cache-hit:
+    description: "Whether the hidden lockfile was restored from its primary key"
   final-stats:
     description: "Final statistics JSON emitted during post cleanup; also written to the job summary"
 runs:

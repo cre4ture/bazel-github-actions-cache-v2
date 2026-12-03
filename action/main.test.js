@@ -3,7 +3,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { artifactName, serverArchitecture, startupTimeoutMilliseconds } = require("./main");
+const {
+  artifactName,
+  keyFileList,
+  restoreHiddenLockfile,
+  serverArchitecture,
+  startupTimeoutMilliseconds,
+} = require("./main");
 
 test("the server supports Linux and Windows amd64/arm64 and Apple Silicon macOS", () => {
   assert.equal(serverArchitecture("linux", "x64"), "amd64");
@@ -48,5 +54,64 @@ test("artifact names outside the safe character set are rejected", () => {
   assert.throws(
     () => withInput("log-artifact", "../server log", () => artifactName("log-artifact")),
     /log-artifact must match/,
+  );
+});
+
+test("hidden-lockfile key files are parsed as non-empty workspace-relative lines", () => {
+  assert.deepEqual(
+    keyFileList(" pnpm-lock.yaml\r\n\r\nfrontend/package-lock.json \n"),
+    ["pnpm-lock.yaml", "frontend/package-lock.json"],
+  );
+});
+
+test("the hidden lockfile restore uses the cache-server subcommand and returns metadata", () => {
+  let invocation;
+  const restored = restoreHiddenLockfile({
+    binary: "/tmp/cache-server",
+    workspace: "/repo",
+    keyFiles: ["pnpm-lock.yaml", "frontend/package-lock.json"],
+    timeoutSeconds: 45,
+    spawn: (command, args, options) => {
+      invocation = { command, args, options };
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          lockfile: "/output/MODULE.bazel.lock",
+          primary_key: "primary",
+          matched_key: "fallback",
+          cache_hit: false,
+          warnings: ["listing was unavailable"],
+        }),
+        stderr: "",
+      };
+    },
+    warn: () => {},
+  });
+  assert.equal(restored.matched_key, "fallback");
+  assert.equal(invocation.command, "/tmp/cache-server");
+  assert.deepEqual(invocation.args.slice(0, 8), [
+    "hidden-lockfile",
+    "restore",
+    "--workspace",
+    "/repo",
+    "--timeout",
+    "45s",
+    "--key-file",
+    "pnpm-lock.yaml",
+  ]);
+  assert.deepEqual(invocation.args.slice(-2), ["--key-file", "frontend/package-lock.json"]);
+  assert.ok(invocation.options.timeout > 45_000);
+});
+
+test("a hidden lockfile restore command failure is surfaced", () => {
+  assert.throws(
+    () => restoreHiddenLockfile({
+      binary: "/tmp/cache-server",
+      workspace: "/repo",
+      keyFiles: [],
+      timeoutSeconds: 45,
+      spawn: () => ({ status: 1, stdout: "", stderr: "MODULE.bazel is missing" }),
+    }),
+    /MODULE\.bazel is missing/,
   );
 });
